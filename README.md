@@ -4,12 +4,15 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.1.0_
+_Version: 0.2.0_
 
-`systemd-audit` reads systemd service unit files offline and reports missing
-sandboxing directives and risky execution settings. It accepts one unit file
-or a directory, where it finds all `*.service` files recursively. It emits
-text or JSON and uses only the Python standard library.
+`systemd-audit` reads systemd `.service` unit files offline and reports missing
+hardening and dangerous settings: no `NoNewPrivileges`, weak `ProtectSystem`/
+`ProtectHome`, `PrivateTmp`, kernel and device protections, root execution,
+commands or environment files from temporary paths, shell wrappers, powerful
+capabilities (`CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, ...), `ReadWritePaths` that
+weaken `ProtectSystem` and relative `Exec*` paths. It merges `.service.d/*.conf`
+drop-in files, just like systemd does.
 
 ## Installation
 
@@ -18,15 +21,9 @@ python -m pip install -e .
 systemd-audit --version
 ```
 
-Development dependencies:
+## Showcase
 
-```sh
-python -m pip install -e ".[dev]"
-```
-
-## Example
-
-With a sample unit file named `demo.service`:
+Input (`demo.service`):
 
 ```ini
 [Unit]
@@ -36,88 +33,102 @@ Description=Weak demo
 User=root
 ExecStart=/bin/sh -c 'echo hello'
 ExecStartPre=/tmp/prepare.sh
+EnvironmentFile=/tmp/app.env
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_RAW
+ReadWritePaths=/etc
 ```
 
-running the tool prints:
+Run:
 
-```text
+```console
 $ systemd-audit demo.service
 target: demo.service
 units: 1
-findings: 7
+findings: 14
+  [high] demo.service: EnvironmentFile loads from a temporary path: /tmp/app.env
   [high] demo.service: ExecStartPre executes from a temporary path: /tmp/prepare.sh
+  [medium] demo.service: CapabilityBoundingSet grants CAP_SYS_ADMIN
   [medium] demo.service: NoNewPrivileges is not enabled
   [medium] demo.service: ProtectSystem is not set to full or strict
   [medium] demo.service: service runs as root (User=root)
   [medium] demo.service: ExecStart invokes a shell with -c: /bin/sh -c 'echo hello'
+  [medium] demo.service: ReadWritePaths=/etc weakens ProtectSystem for a system directory
+  [low] demo.service: PrivateDevices is not enabled
+  [low] demo.service: ProtectKernelModules is not enabled
+  [low] demo.service: ProtectKernelTunables is not enabled
+  [low] demo.service: RestrictSUIDSGID is not enabled
   [low] demo.service: PrivateTmp is not enabled
   [low] demo.service: ProtectHome is not enabled
 ```
 
-Emit JSON:
+Directory, drop-ins, JSON and CI gate:
 
 ```sh
-systemd-audit /etc/systemd/system --json
+systemd-audit /etc/systemd/system
+systemd-audit /lib/systemd/system --json --strict
+systemd-audit demo.service --strict
 ```
 
-The JSON object contains `target`, `units` (each with `path`, `name` and
-`findings`), a `summary` and a flat `findings` list.
+- A directory is scanned recursively for `*.service` files. Symlinks and
+  non-service files are skipped.
+- For each unit, `NAME.service.d/*.conf` files are read in name order and
+  merged into the unit. Drop-in paths are listed in JSON under
+  `units[].dropins`.
+- `--strict` exits with status 2 when there are findings, 1 on read or
+  encoding errors and 0 when clean.
+- JSON output contains `target`, `units` (path, name, drop-ins, findings),
+  `summary` (units, findings, severity counts) and a flat `findings` list.
+- Input must be valid UTF-8; binary files are rejected with a clear error.
 
-Use `--strict` to return exit status 2 when the audit has findings:
+## Checks
 
-```sh
-systemd-audit /etc/systemd/system --strict
-```
-
-## What is checked
-
-- **Unit parsing**: sections and `Key=Value` lines in `[Service]`. Blank
-  lines, comments starting with `#` or `;`, and backslash line continuations
-  are handled. Values outside `[Service]` are ignored.
-- **`NoNewPrivileges`** (medium): missing, or set to a false value.
-- **`ProtectSystem`** (medium): missing, or not one of `yes`, `true`, `full`,
-  `strict`, `on` or `1`.
-- **`ProtectHome`** (low): missing, or not one of `yes`, `true`, `tmpfs`, `on`
-  or `1`.
-- **`PrivateTmp`** (low): missing or not enabled.
-- **`User`** (medium): runs as root when `User=root` or `User=0` is set, or
-  when `User=` is absent and `DynamicUser=yes` is not enabled.
-- **Execution directives** (`ExecStart`, `ExecStartPre`, `ExecStartPost`,
-  `ExecStop`, `ExecStopPost`, `ExecReload`):
-  - `exec-from-tmp` (high): path under `/tmp`, `/var/tmp` or `/dev/shm`.
-  - `relative-exec-path` (medium): executable path is relative or empty.
-  - `shell-wrapper` (medium): command invokes `sh`, `bash`, `dash` or `zsh`
-    with `-c`.
-- **Missing section** (medium): the file has no `[Service]` section.
-- **Systemd command prefixes**: leading `-`, `@`, `+`, `!` and `:` prefixes
-  are stripped before the executable path is checked.
-
-Findings are ordered by severity (high, medium, low), then unit, code and
-message.
+- **Core hardening**: missing or disabled `NoNewPrivileges` (`medium`),
+  `ProtectSystem` not `full`/`strict` (`medium`), `ProtectHome` not restrictive
+  (`low`), `PrivateTmp` not enabled (`low`), and missing or disabled
+  `ProtectKernelTunables`, `ProtectKernelModules`, `PrivateDevices` and
+  `RestrictSUIDSGID` (`low` each).
+- **Identity**: `User=root`, `User=0`, an empty `User=` that resets to root,
+  or no `User=` without `DynamicUser=yes` is `medium` (`root-user`).
+- **Execution**: `Exec*` entries must start with an absolute path
+  (`relative-exec-path`, `medium`), must not execute from `/tmp`, `/var/tmp`
+  or `/dev/shm` (`exec-from-tmp`, `high`) and must not invoke `sh`/`bash`/
+  `dash`/`zsh -c` (`shell-wrapper`, `medium`). Leading `-@+!:` prefixes are
+  handled.
+- **Environment**: `EnvironmentFile` entries under temporary paths are `high`
+  (`env-file-tmp`).
+- **Capabilities**: `CapabilityBoundingSet` and `AmbientCapabilities`
+  allowlists that include `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`,
+  `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`, `CAP_NET_ADMIN`, `CAP_SYS_RAWIO`,
+  `CAP_MAC_ADMIN`, `CAP_MAC_OVERRIDE` or `CAP_SYS_TIME` are `medium`
+  (`dangerous-capability`). Blacklist form (`~CAP_...`) is not flagged.
+- **Writable paths**: `ReadWritePaths` re-opening `/`, `/etc`, `/usr`, `/boot`,
+  `/bin`, `/sbin` or `/lib` is `medium` (`writable-system-path`).
+- **Parsing**: continuation lines ending in `\`, `#`/`;` comment lines, empty
+  assignments and repeated keys are handled. Last value wins for scalar keys,
+  as in systemd.
 
 ## Limits
 
-- This is a static text audit. It does not call `systemctl`, load unit
-  drop-ins, merge vendor defaults, evaluate specifiers or environment files,
-  or check whether directives are valid for the installed systemd version.
-- Only `*.service` files are collected in directory mode. Templates and
-  instances such as `foo@.service` are read as plain text and no instance
-  overrides are resolved.
-- Empty assignments do not reset earlier values in this parser. For scalar
-  directives the last non-empty value is used; empty `Exec*` entries are
-  skipped.
-- Only the directives listed above are checked. Other useful hardening such as
-  `CapabilityBoundingSet`, `RestrictAddressFamilies`, `SystemCallFilter`,
-  `ReadWritePaths` and `ProtectKernel*` is not evaluated.
-- The shell-wrapper check is a text pattern for a shell name followed by `-c`.
-  It does not parse shell quoting, scripts run through other interpreters, or
-  commands built by wrappers.
-- A missing hardening directive is not always a defect: services that need
-  broad access can require weaker settings. Review each finding in context.
-- Directory traversal reads files as UTF-8 with replacement characters and
-  does not verify ownership or permissions of unit files.
-- `--strict` returns status 2 for any finding, including low-severity ones.
-  It returns 0 when the audit has no findings and 1 for input errors.
+- This is a static heuristic review, not a systemd validator. It does not run
+  `systemd-analyze security`, does not resolve templates (`app@.service`),
+  `%` specifiers, `Environment=` expansion, `Drop-in` `[Unit]` conditions or
+  `~`/`+`/`-` path prefixes on `ReadWritePaths` (the token is stripped).
+- Drop-in merging is additive for every key; systemd resets list keys such as
+  `ExecStart` with an empty assignment (`ExecStart=`), which this tool does not
+  model for list keys. Only `*.conf` drop-ins next to the unit are read; the
+  `/run` and `/usr/lib` drop-in search path and `systemctl edit` overrides are
+  not followed.
+- `CapabilityBoundingSet=` with an empty value (reset to default) is treated
+  as no tokens, and capability names are not resolved against the system's
+  `capability.h`. A blacklist starting with `~` is skipped entirely, even if
+  other capabilities are listed after it.
+- The hardening baseline is generic. Services that legitimately run as root
+  or need capabilities will produce findings; review each one in context.
+- Units in section names other than `[Service]` are not evaluated (timers,
+  sockets and mount units are reported only as missing a `[Service]` section
+  when passed directly).
+- Directory scans read every regular `*.service` file with no size limit, and
+  input must be UTF-8.
 
 ## Development
 

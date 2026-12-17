@@ -33,6 +33,7 @@ def report_to_dict(result: AuditResult) -> dict[str, Any]:
             {
                 "path": audit.path,
                 "name": audit.name,
+                "dropins": list(audit.dropins),
                 "findings": [
                     {
                         "severity": finding.severity,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,20 @@ SEVERITY_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
 TRUE_VALUES = {"1", "yes", "true", "on"}
 PROTECT_SYSTEM_VALUES = {"1", "yes", "true", "on", "full", "strict"}
 PROTECT_HOME_VALUES = {"1", "yes", "true", "on", "tmpfs"}
+TMP_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
+DANGEROUS_CAPABILITIES = {
+    "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_MAC_ADMIN",
+    "CAP_MAC_OVERRIDE",
+    "CAP_NET_ADMIN",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_MODULE",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_RAWIO",
+    "CAP_SYS_TIME",
+}
+WRITABLE_SYSTEM_PATHS = {"/", "/etc", "/usr", "/boot", "/bin", "/sbin", "/lib"}
 
 
 class SystemdAuditError(ValueError):
@@ -38,6 +53,7 @@ class UnitAudit:
     path: str
     name: str
     findings: tuple[Finding, ...]
+    dropins: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -86,28 +102,71 @@ def _parse_service(text: str) -> tuple[dict[str, tuple[str, ...]], bool]:
     return {key: tuple(values) for key, values in directives.items()}, service_seen
 
 
+def _merge(
+    base: dict[str, tuple[str, ...]], override: dict[str, tuple[str, ...]]
+) -> dict[str, tuple[str, ...]]:
+    merged = dict(base)
+    for key, values in override.items():
+        merged[key] = merged.get(key, ()) + values
+    return merged
+
+
 def _last(values: tuple[str, ...]) -> str | None:
-    for value in reversed(values):
-        if value != "":
-            return value
-    return None
+    return values[-1] if values else None
 
 
 def _is_true(value: str | None) -> bool:
     return value is not None and value.lower() in TRUE_VALUES
 
 
-def audit_unit(text: str, name: str, path: str) -> UnitAudit:
-    """Parse and audit the text of one systemd service unit."""
+def _check_directive_presence(
+    add: Callable[[str, str, str], None],
+    directives: dict[str, tuple[str, ...]],
+) -> None:
+    checks = (
+        ("ProtectKernelTunables", "missing-protect-kernel-tunables", "ProtectKernelTunables"),
+        ("ProtectKernelModules", "missing-protect-kernel-modules", "ProtectKernelModules"),
+        ("PrivateDevices", "missing-private-devices", "PrivateDevices"),
+        ("RestrictSUIDSGID", "missing-restrict-suid-sgid", "RestrictSUIDSGID"),
+    )
+    for key, code, label in checks:
+        value = _last(directives.get(key, ()))
+        if value is None:
+            add("low", code, f"{label} is not enabled")
+        elif not _is_true(value):
+            add("low", code, f"{label}={value} is not enabled")
+
+
+def _capability_tokens(values: tuple[str, ...]) -> list[str]:
+    tokens: list[str] = []
+    for value in values:
+        tokens.extend(token for token in value.replace("\t", " ").split() if token)
+    return tokens
+
+
+def audit_unit(
+    text: str,
+    name: str,
+    path: str,
+    dropin_texts: tuple[tuple[str, str], ...] = (),
+) -> UnitAudit:
+    """Parse and audit the text of one systemd service unit plus optional drop-ins."""
     directives, service_seen = _parse_service(text)
+    dropins: list[str] = []
+    for dropin_path, dropin_text in dropin_texts:
+        extra, extra_service = _parse_service(dropin_text)
+        if extra_service:
+            directives = _merge(directives, extra)
+            dropins.append(dropin_path)
     findings: list[Finding] = []
+    if not service_seen:
+        findings.append(
+            Finding(name, "medium", "missing-service-section", "unit has no [Service] section")
+        )
+        return UnitAudit(path=path, name=name, findings=tuple(findings))
 
     def add(severity: str, code: str, message: str) -> None:
         findings.append(Finding(name, severity, code, message))
-
-    if not service_seen:
-        add("medium", "missing-service-section", "unit has no [Service] section")
-        return UnitAudit(path=path, name=name, findings=tuple(findings))
 
     value = _last(directives.get("NoNewPrivileges", ()))
     if value is None:
@@ -141,13 +200,29 @@ def audit_unit(text: str, name: str, path: str) -> UnitAudit:
     elif not _is_true(value):
         add("low", "private-tmp", f"PrivateTmp={value} is not enabled")
 
+    _check_directive_presence(add, directives)
+
     user = _last(directives.get("User", ()))
     dynamic_user = _is_true(_last(directives.get("DynamicUser", ())))
-    if user is not None:
-        if user.lower() in {"root", "0"}:
-            add("medium", "root-user", "service runs as root (User=root)")
-    elif not dynamic_user:
-        add("medium", "root-user", "service runs as root (set User= or DynamicUser=yes)")
+    if user is not None and user.lower() in {"root", "0"}:
+        add("medium", "root-user", "service runs as root (User=root)")
+    elif (user is None or user == "") and not dynamic_user:
+        if user == "":
+            add("medium", "root-user", "service runs as root (User= is empty and resets to root)")
+        else:
+            add("medium", "root-user", "service runs as root (set User= or DynamicUser=yes)")
+
+    for key in ("CapabilityBoundingSet", "AmbientCapabilities"):
+        tokens = _capability_tokens(directives.get(key, ()))
+        if not tokens or tokens[0].startswith("~"):
+            continue
+        bad = sorted({token.upper() for token in tokens} & DANGEROUS_CAPABILITIES)
+        for capability in bad:
+            add(
+                "medium",
+                "dangerous-capability",
+                f"{key} grants {capability}",
+            )
 
     for key in EXEC_KEYS:
         for command in directives.get(key, ()):
@@ -164,7 +239,7 @@ def audit_unit(text: str, name: str, path: str) -> UnitAudit:
                     f"{key} uses a relative or empty path: {command}",
                 )
             elif exec_path in {"/tmp", "/var/tmp", "/dev/shm"} or exec_path.startswith(
-                ("/tmp/", "/var/tmp/", "/dev/shm/")
+                TMP_PREFIXES
             ):
                 add(
                     "high",
@@ -174,16 +249,63 @@ def audit_unit(text: str, name: str, path: str) -> UnitAudit:
             if SHELL_RE.search(command):
                 add("medium", "shell-wrapper", f"{key} invokes a shell with -c: {command}")
 
+    for value in directives.get("EnvironmentFile", ()):
+        for filename in value.lstrip("-").split():
+            if filename.startswith(TMP_PREFIXES):
+                add(
+                    "high",
+                    "env-file-tmp",
+                    f"EnvironmentFile loads from a temporary path: {filename}",
+                )
+
+    for value in directives.get("ReadWritePaths", ()):
+        for token in value.split():
+            cleaned = token.lstrip("+-")
+            if cleaned.rstrip("/") == "" and cleaned.startswith("/"):
+                cleaned = "/"
+            if cleaned in WRITABLE_SYSTEM_PATHS:
+                add(
+                    "medium",
+                    "writable-system-path",
+                    f"ReadWritePaths={token} weakens ProtectSystem for a system directory",
+                )
+
     findings.sort(key=lambda item: (SEVERITY_RANK[item.severity], item.code, item.message))
-    return UnitAudit(path=path, name=name, findings=tuple(findings))
+    return UnitAudit(path=path, name=name, findings=tuple(findings), dropins=tuple(dropins))
 
 
-def _read_file(path: Path) -> UnitAudit:
+def _read_text(path: Path) -> str:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        data = path.read_bytes()
     except OSError as exc:
         raise SystemdAuditError(f"cannot read {path}: {exc.strerror or exc}") from exc
-    return audit_unit(text, path.name, str(path))
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise SystemdAuditError(f"cannot read {path}: not valid UTF-8 text") from exc
+
+
+def _dropin_files(unit_path: Path) -> list[Path]:
+    dropin_dir = unit_path.parent / f"{unit_path.name}.d"
+    if not dropin_dir.is_dir():
+        return []
+    try:
+        return sorted(
+            (
+                child
+                for child in dropin_dir.glob("*.conf")
+                if child.is_file() and not child.is_symlink()
+            ),
+            key=lambda item: item.name,
+        )
+    except OSError as exc:
+        raise SystemdAuditError(f"cannot list {dropin_dir}: {exc.strerror or exc}") from exc
+
+
+def _audit_file(path: Path) -> UnitAudit:
+    text = _read_text(path)
+    dropin_texts = tuple((str(dropin), _read_text(dropin)) for dropin in _dropin_files(path))
+    return audit_unit(text, path.name, str(path), dropin_texts=dropin_texts)
 
 
 def audit_target(target: str) -> AuditResult:
@@ -194,14 +316,18 @@ def audit_target(target: str) -> AuditResult:
     if path.is_dir():
         try:
             children = sorted(
-                (child for child in path.rglob("*.service") if child.is_file()),
+                (
+                    child
+                    for child in path.rglob("*.service")
+                    if child.is_file() and not child.is_symlink()
+                ),
                 key=lambda item: str(item),
             )
         except OSError as exc:
             raise SystemdAuditError(f"cannot list {path}: {exc.strerror or exc}") from exc
-        audits = tuple(_read_file(child) for child in children)
+        audits = tuple(_audit_file(child) for child in children)
     else:
-        audits = (_read_file(path),)
+        audits = (_audit_file(path),)
     findings = [finding for audit in audits for finding in audit.findings]
     findings.sort(
         key=lambda item: (SEVERITY_RANK[item.severity], item.unit, item.code, item.message)
