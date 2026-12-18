@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- Added `permissions-start-only` (`PermissionsStartOnly=true`) and
+  `namespaces-unrestricted` (`RestrictNamespaces=no`).
+- Added SARIF 2.1.0 output, severity thresholds (`--fail-on`, `--min-severity`),
+  JSON baselines (`--write-baseline`, `--baseline`) and `.auditignore`
+  suppression (`--ignore`).
+- Tests for the new checks and for the CI gate: SARIF structure, baselines,
+  ignore rules, severity thresholds and error handling.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

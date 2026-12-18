@@ -202,6 +202,18 @@ def audit_unit(
 
     _check_directive_presence(add, directives)
 
+    if _is_true(_last(directives.get("PermissionsStartOnly", ()))):
+        add(
+            "medium",
+            "permissions-start-only",
+            "PermissionsStartOnly=true runs ExecStartPre as root and is deprecated",
+        )
+    value = _last(directives.get("RestrictNamespaces", ()))
+    if value is not None and value.strip().lower() in {"no", "false", "0"}:
+        add(
+            "medium", "namespaces-unrestricted", f"RestrictNamespaces={value} allows all namespaces"
+        )
+
     user = _last(directives.get("User", ()))
     dynamic_user = _is_true(_last(directives.get("DynamicUser", ())))
     if user is not None and user.lower() in {"root", "0"}:

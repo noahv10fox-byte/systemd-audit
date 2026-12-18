@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `systemd-audit` reads systemd `.service` unit files offline and reports missing
 hardening and dangerous settings: no `NoNewPrivileges`, weak `ProtectSystem`/
@@ -107,6 +107,32 @@ systemd-audit demo.service --strict
   assignments and repeated keys are handled. Last value wins for scalar keys,
   as in systemd.
 
+## CI integration (0.3.0)
+
+The audit can run as a CI gate:
+
+```sh
+# SARIF 2.1.0 for code scanning dashboards
+systemd-audit demo.service --format sarif > systemd-audit.sarif
+
+# Gate only on high findings, hide low findings from reports
+systemd-audit demo.service --fail-on high --min-severity medium
+
+# Accept current findings, then fail only on new ones
+systemd-audit demo.service --write-baseline baseline.json
+systemd-audit demo.service --baseline baseline.json --fail-on medium
+
+# Suppress accepted findings with a code and an optional path glob
+printf 'weak-setting sysctl.d/*\n' > .auditignore
+systemd-audit demo.service --ignore .auditignore --fail-on high
+```
+
+`--fail-on` accepts `none`, `low`, `medium` or `high`; `--strict` still means
+"fail on any finding". `--format` accepts `text`, `json` or `sarif`, and
+`--json` remains an alias for JSON. Baseline files store stable fingerprints
+built from the rule code and message, not line numbers. `.auditignore` lines
+use `<code> [path-glob]` and `#` comments.
+
 ## Limits
 
 - This is a static heuristic review, not a systemd validator. It does not run
@@ -129,6 +155,9 @@ systemd-audit demo.service --strict
   when passed directly).
 - Directory scans read every regular `*.service` file with no size limit, and
   input must be UTF-8.
+
+- - The unit parser reads service directives and local drop-ins only; it does not
+  resolve `EnvironmentFile` contents or systemd defaults compiled into the host.
 
 ## Development
 
